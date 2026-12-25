@@ -161,6 +161,7 @@ export interface AgentStep {
   iteration?: number;
   /** Reasoning behind this step (when LLM-planner is used) */
   reasoning?: string;
+  args?: Record<string, unknown>;
 }
 
 export interface AgentPlan {
