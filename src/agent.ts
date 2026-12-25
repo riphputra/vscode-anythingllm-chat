@@ -289,6 +289,7 @@ Rules:
       detail: s.detail,
       status: 'pending' as AgentStepStatus,
       reasoning: `LLM-planned: ${s.tool}`,
+      args: s.args,
     }));
 
     // Always ensure finalize at the end
@@ -302,6 +303,52 @@ Rules:
   // ─────────────────────────────────────────────────────────────────────────────
   // Strategy 3: ReAct (Reason → Act → Observe → repeat)
   // ─────────────────────────────────────────────────────────────────────────────
+
+  private parseReActAction(thought: string): { toolName: string; argsStr?: string } | null {
+    const actionMatch = thought.match(/ACTION:\s*(\w+)\s*(\()?/i);
+    if (!actionMatch) {
+      return null;
+    }
+
+    const toolName = actionMatch[1].trim();
+    if (!actionMatch[2]) {
+      return { toolName };
+    }
+
+    const openParenIndex = (actionMatch.index ?? 0) + actionMatch[0].lastIndexOf('(');
+    let depth = 1;
+    let inString = false;
+    let escaped = false;
+
+    for (let i = openParenIndex + 1; i < thought.length; i++) {
+      const char = thought[i];
+
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (char === '\\') {
+          escaped = true;
+        } else if (char === '"') {
+          inString = false;
+        }
+        continue;
+      }
+
+      if (char === '"') {
+        inString = true;
+      } else if (char === '(') {
+        depth++;
+      } else if (char === ')') {
+        depth--;
+        if (depth === 0) {
+          const argsStr = thought.slice(openParenIndex + 1, i).trim();
+          return { toolName, argsStr: argsStr || undefined };
+        }
+      }
+    }
+
+    return null;
+  }
 
   private async runReActLoop(ctx: AgentContext, onEvent: AgentEventHandler, maxIterations: number): Promise<void> {
     for (let iter = 1; iter <= maxIterations; iter++) {
@@ -358,7 +405,7 @@ Rules:
       onEvent({ type: 'step_done', payload: { stepId: thoughtStep.id, tool: 'plan', result: thought.slice(0, 200), durationMs: 0 } });
 
       // Parse thought for ACTION
-      const actionMatch = thought.match(/ACTION:\s*(\w+)\s*(?:\((.+?)\))?/i);
+      const action = this.parseReActAction(thought);
       const finishMatch = thought.match(/FINAL_ANSWER\s*:/i) || thought.match(/FINISH\s*$/i) || thought.match(/^FINISH\s*$/im);
 
       if (finishMatch || iter === maxIterations) {
@@ -368,14 +415,14 @@ Rules:
         return;
       }
 
-      if (!actionMatch) {
+      if (!action) {
         // LLM didn't follow format — try synthesize anyway
         await this.synthesizeFinalAnswer(ctx, onEvent, thought);
         return;
       }
 
-      const toolName = actionMatch[1].toLowerCase();
-      const argsStr = actionMatch[2];
+      const toolName = action.toolName.toLowerCase();
+      const argsStr = action.argsStr;
 
       // 2. ACT: execute the chosen tool
       const actStep: AgentStep = {
@@ -849,9 +896,13 @@ Provide a structured, complete, and actionable answer. If information is insuffi
   }
 
   private async toolFromRegistry(step: AgentStep, ctx: AgentContext, onEvent: AgentEventHandler): Promise<void> {
+    const fallbackQuery = this.extractQuery(ctx.goal);
+    const args = step.args && Object.keys(step.args).length > 0
+      ? step.args
+      : { query: fallbackQuery, path: fallbackQuery };
     const result = await executeTool(
       step.tool,
-      { query: this.extractQuery(ctx.goal), path: this.extractQuery(ctx.goal) },
+      args,
       ctx.toolContext,
       (msg) => onEvent({ type: 'step_progress', payload: { stepId: step.id, message: msg } })
     );
