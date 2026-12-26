@@ -1,6 +1,12 @@
 import * as vscode from 'vscode';
 import { AnythingLLMClient, AnythingLLMError } from './anythingllmClient';
-import { executeTool, toNativeToolDefinitions, type ToolContext, type ToolProgressFn } from './agentTools';
+import {
+  executeTool,
+  toNativeToolDefinitions,
+  validateToolArguments,
+  type ToolContext,
+  type ToolProgressFn,
+} from './agentTools';
 import { Config } from './config';
 import { Logger } from './logger';
 import type {
@@ -28,6 +34,7 @@ import type {
 const MAX_ITERATIONS_DEFAULT = 5;
 const MAX_STEPS_TOTAL = 25;
 const MAX_CHARS_PER_OBSERVATION = 8_000;
+const MAX_OBSERVATION_CONTEXT_CHARS = 24_000;
 
 export type { AgentStepStatus, AgentToolName };
 
@@ -47,6 +54,168 @@ interface AgentContext {
   abortSignal?: AbortSignal;
   iteration: number;
   toolContext: ToolContext;
+}
+
+interface ReActAction {
+  toolName: string;
+  argsStr?: string;
+}
+
+type ReActArgumentsResult =
+  | { ok: true; args: Record<string, unknown> }
+  | { ok: false; error: string };
+
+export function parseReActAction(thought: string): ReActAction | null {
+  const actionMatch = thought.match(/ACTION:\s*(\w+)\s*(\()?/i);
+  if (!actionMatch) {
+    return null;
+  }
+
+  const toolName = actionMatch[1].trim();
+  if (!actionMatch[2]) {
+    return { toolName };
+  }
+
+  const openParenIndex = (actionMatch.index ?? 0) + actionMatch[0].lastIndexOf('(');
+  let depth = 1;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = openParenIndex + 1; i < thought.length; i++) {
+    const char = thought[i];
+
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (char === '\\') {
+        escaped = true;
+      } else if (char === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (char === '"') {
+      inString = true;
+    } else if (char === '(') {
+      depth++;
+    } else if (char === ')') {
+      depth--;
+      if (depth === 0) {
+        const argsStr = thought.slice(openParenIndex + 1, i).trim();
+        return { toolName, argsStr: argsStr || undefined };
+      }
+    }
+  }
+
+  return null;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+function fallbackArgsForTool(toolName: string, query: string): Record<string, unknown> {
+  if (!query) {
+    return {};
+  }
+  switch (toolName) {
+    case 'vector_search':
+      return { query };
+    case 'file_read':
+    case 'open_file':
+    case 'list_directory':
+      return { path: query };
+    case 'grep_search':
+      return { pattern: query };
+    default:
+      return {};
+  }
+}
+
+export function decodeReActArguments(
+  toolName: string,
+  argsStr: string | undefined,
+  fallbackQuery: string
+): ReActArgumentsResult {
+  let args: Record<string, unknown>;
+
+  if (!argsStr) {
+    args = fallbackArgsForTool(toolName, fallbackQuery);
+  } else {
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(argsStr);
+    } catch {
+      return { ok: false, error: `Invalid JSON arguments for ${toolName}.` };
+    }
+
+    if (typeof decoded === 'string') {
+      try {
+        decoded = JSON.parse(decoded);
+      } catch {
+        return { ok: false, error: `Invalid JSON-stringified arguments for ${toolName}.` };
+      }
+    }
+
+    if (!isPlainObject(decoded)) {
+      return { ok: false, error: `Arguments for ${toolName} must be a JSON object.` };
+    }
+    args = { ...decoded };
+  }
+
+  const validationError = validateToolArguments(toolName, args);
+  if (validationError) {
+    return { ok: false, error: validationError };
+  }
+  return { ok: true, args };
+}
+
+export function truncateObservation(text: string, maxChars = MAX_CHARS_PER_OBSERVATION): string {
+  if (text.length <= maxChars) {
+    return text;
+  }
+
+  const marker = '\n...[middle truncated]...\n';
+  if (maxChars <= marker.length) {
+    return text.slice(-maxChars);
+  }
+  const available = maxChars - marker.length;
+  const headLength = Math.floor(available / 3);
+  const tailLength = available - headLength;
+  return `${text.slice(0, headLength)}${marker}${text.slice(-tailLength)}`;
+}
+
+export function formatObservationContext(
+  observations: string[],
+  maxChars = MAX_OBSERVATION_CONTEXT_CHARS
+): string {
+  const retained: string[] = [];
+  let remaining = maxChars;
+
+  for (let index = observations.length - 1; index >= 0; index--) {
+    const separatorLength = retained.length > 0 ? 2 : 0;
+    const available = remaining - separatorLength;
+    if (available <= 0) {
+      break;
+    }
+
+    const observation = observations[index];
+    const entry = observation.length <= available
+      ? observation
+      : truncateObservation(observation, available);
+    retained.push(entry);
+    remaining -= entry.length + separatorLength;
+    if (entry.length < observation.length) {
+      break;
+    }
+  }
+
+  return retained.reverse().join('\n\n');
 }
 
 export class Agent {
@@ -304,50 +473,8 @@ Rules:
   // Strategy 3: ReAct (Reason → Act → Observe → repeat)
   // ─────────────────────────────────────────────────────────────────────────────
 
-  private parseReActAction(thought: string): { toolName: string; argsStr?: string } | null {
-    const actionMatch = thought.match(/ACTION:\s*(\w+)\s*(\()?/i);
-    if (!actionMatch) {
-      return null;
-    }
-
-    const toolName = actionMatch[1].trim();
-    if (!actionMatch[2]) {
-      return { toolName };
-    }
-
-    const openParenIndex = (actionMatch.index ?? 0) + actionMatch[0].lastIndexOf('(');
-    let depth = 1;
-    let inString = false;
-    let escaped = false;
-
-    for (let i = openParenIndex + 1; i < thought.length; i++) {
-      const char = thought[i];
-
-      if (inString) {
-        if (escaped) {
-          escaped = false;
-        } else if (char === '\\') {
-          escaped = true;
-        } else if (char === '"') {
-          inString = false;
-        }
-        continue;
-      }
-
-      if (char === '"') {
-        inString = true;
-      } else if (char === '(') {
-        depth++;
-      } else if (char === ')') {
-        depth--;
-        if (depth === 0) {
-          const argsStr = thought.slice(openParenIndex + 1, i).trim();
-          return { toolName, argsStr: argsStr || undefined };
-        }
-      }
-    }
-
-    return null;
+  private parseReActAction(thought: string): ReActAction | null {
+    return parseReActAction(thought);
   }
 
   private async runReActLoop(ctx: AgentContext, onEvent: AgentEventHandler, maxIterations: number): Promise<void> {
@@ -435,31 +562,28 @@ Rules:
       };
       onEvent({ type: 'step_start', payload: { stepId: actStep.id, tool: toolName, iteration: iter } });
 
-      let args: Record<string, unknown> = {};
-      if (argsStr) {
-        try {
-          args = JSON.parse(argsStr);
-        } catch {
-          // Treat as query string
-          args = { query: argsStr, path: argsStr, pattern: argsStr, command: argsStr, url: argsStr };
-        }
+      const decodedArgs = decodeReActArguments(toolName, argsStr, this.extractQuery(ctx.goal));
+      const args = decodedArgs.ok ? decodedArgs.args : {};
+      let result: { ok: boolean; output: string; sources?: Array<{ title?: string; source: string; text?: string }> };
+
+      if (decodedArgs.ok) {
+        onEvent({
+          type: 'tool_call',
+          payload: {
+            stepId: actStep.id,
+            tool: toolName,
+            args,
+            iteration: iter,
+          },
+        });
+
+        const progress: ToolProgressFn = (msg) => {
+          onEvent({ type: 'step_progress', payload: { stepId: actStep.id, message: msg, iteration: iter } });
+        };
+        result = await executeTool(toolName, args, ctx.toolContext, progress);
+      } else {
+        result = { ok: false, output: decodedArgs.error };
       }
-
-      onEvent({
-        type: 'tool_call',
-        payload: {
-          stepId: actStep.id,
-          tool: toolName,
-          args,
-          iteration: iter,
-        },
-      });
-
-      const progress: ToolProgressFn = (msg) => {
-        onEvent({ type: 'step_progress', payload: { stepId: actStep.id, message: msg, iteration: iter } });
-      };
-
-      const result = await executeTool(toolName, args, ctx.toolContext, progress);
 
       actStep.status = result.ok ? 'done' : 'failed';
       actStep.result = result.output.slice(0, 500);
@@ -491,7 +615,7 @@ Rules:
       }
 
       // 3. OBSERVE: store observation for next iteration
-      ctx.accumulatedObservations.push(`[Iteration ${iter}] Tool: ${toolName}\nArgs: ${JSON.stringify(args).slice(0, 500)}\nResult: ${result.output.slice(0, MAX_CHARS_PER_OBSERVATION)}`);
+      ctx.accumulatedObservations.push(`[Iteration ${iter}] Tool: ${toolName}\nArgs: ${JSON.stringify(args).slice(0, 500)}\nResult: ${truncateObservation(result.output)}`);
     }
 
     // Hit max iterations — synthesize anyway
@@ -500,8 +624,9 @@ Rules:
   }
 
   private buildReActPrompt(ctx: AgentContext, iter: number): string {
-    const observations = ctx.accumulatedObservations.length > 0
-      ? `\n\n--- PREVIOUS OBSERVATIONS ---\n${ctx.accumulatedObservations.join('\n\n')}`
+    const observationContext = formatObservationContext(ctx.accumulatedObservations);
+    const observations = observationContext
+      ? `\n\n--- PREVIOUS OBSERVATIONS ---\n${observationContext}`
       : '';
 
     const editorHint = ctx.editorContext
@@ -529,8 +654,9 @@ ACTION: vector_search({"query": "leave policy", "topN": 6})`;
   }
 
   private async synthesizeFinalAnswer(ctx: AgentContext, onEvent: AgentEventHandler, _lastThought: string): Promise<void> {
-    const observationsBlock = ctx.accumulatedObservations.length > 0
-      ? `\n\n--- OBSERVATIONS FROM TOOL CALLS ---\n${ctx.accumulatedObservations.join('\n\n')}`
+    const observationContext = formatObservationContext(ctx.accumulatedObservations);
+    const observationsBlock = observationContext
+      ? `\n\n--- OBSERVATIONS FROM TOOL CALLS ---\n${observationContext}`
       : '';
 
     const editorBlock = ctx.editorContext
@@ -612,8 +738,9 @@ Provide a structured, complete, and actionable answer. If information is insuffi
       ctx.iteration = iteration;
       onEvent({ type: 'iteration', payload: { iteration, maxIterations: maxIter } });
 
-      const observationsBlock = ctx.accumulatedObservations.length > 0
-        ? `\n\n--- TOOL RESULTS SO FAR ---\n${ctx.accumulatedObservations.join('\n\n')}`
+      const observationContext = formatObservationContext(ctx.accumulatedObservations);
+      const observationsBlock = observationContext
+        ? `\n\n--- TOOL RESULTS SO FAR ---\n${observationContext}`
         : '';
 
       const prompt = `${ctx.goal}${observationsBlock}`;
@@ -712,7 +839,7 @@ Provide a structured, complete, and actionable answer. If information is insuffi
           for (const s of result.sources) ctx.accumulatedSources.push(s);
         }
 
-        ctx.accumulatedObservations.push(`Tool ${tc.function.name} returned:\n${result.output.slice(0, MAX_CHARS_PER_OBSERVATION)}`);
+        ctx.accumulatedObservations.push(`Tool ${tc.function.name} returned:\n${truncateObservation(result.output)}`);
       }
     }
 
@@ -844,8 +971,9 @@ Provide a structured, complete, and actionable answer. If information is insuffi
   }
 
   private async toolChat(step: AgentStep, ctx: AgentContext, onEvent: AgentEventHandler): Promise<void> {
-    const contextBlock = ctx.accumulatedObservations.length > 0
-      ? `\n\n--- Additional context accumulated so far ---\n${ctx.accumulatedObservations.join('\n\n')}`
+    const observationContext = formatObservationContext(ctx.accumulatedObservations);
+    const contextBlock = observationContext
+      ? `\n\n--- Additional context accumulated so far ---\n${observationContext}`
       : '';
 
     const systemPrompt = `You are an AnythingLLM AI Agent. Accomplish the user's goal below by leveraging the context you gathered via tool calls. Reply in clear, structured English.`;
@@ -899,7 +1027,7 @@ Provide a structured, complete, and actionable answer. If information is insuffi
     const fallbackQuery = this.extractQuery(ctx.goal);
     const args = step.args && Object.keys(step.args).length > 0
       ? step.args
-      : { query: fallbackQuery, path: fallbackQuery };
+      : fallbackArgsForTool(step.tool, fallbackQuery);
     const result = await executeTool(
       step.tool,
       args,
@@ -908,7 +1036,7 @@ Provide a structured, complete, and actionable answer. If information is insuffi
     );
 
     step.result = result.output.slice(0, 500);
-    ctx.accumulatedObservations.push(`[${step.tool}] ${result.output.slice(0, MAX_CHARS_PER_OBSERVATION)}`);
+    ctx.accumulatedObservations.push(`[${step.tool}] ${truncateObservation(result.output)}`);
 
     if (result.sources) {
       for (const s of result.sources) ctx.accumulatedSources.push(s);

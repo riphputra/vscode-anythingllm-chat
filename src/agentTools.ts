@@ -860,6 +860,53 @@ export function listTools(): AgentTool[] {
   return ALL_TOOLS;
 }
 
+export function validateToolArguments(name: string, args: Record<string, unknown>): string | undefined {
+  if (typeof args !== 'object' || args === null || Array.isArray(args)) {
+    return `Invalid arguments for ${name}: expected a JSON object.`;
+  }
+
+  const tool = TOOL_MAP.get(name);
+  if (!tool) {
+    return `Unknown tool: ${name}`;
+  }
+
+  const properties = tool.parameters.properties as Record<string, { type?: unknown }> | undefined;
+  const required = Array.isArray(tool.parameters.required) ? tool.parameters.required : [];
+
+  for (const key of required) {
+    if (typeof key !== 'string' || !Object.prototype.hasOwnProperty.call(args, key)) {
+      return `Invalid arguments for ${name}: required argument "${String(key)}" is missing.`;
+    }
+
+    const value = args[key];
+    if (value === undefined || value === null) {
+      return `Invalid arguments for ${name}: required argument "${key}" is missing.`;
+    }
+
+    const expectedType = properties?.[key]?.type;
+    if (expectedType === 'string' && typeof value !== 'string') {
+      return `Invalid arguments for ${name}: argument "${key}" must be a string.`;
+    }
+    if (expectedType === 'number' && typeof value !== 'number') {
+      return `Invalid arguments for ${name}: argument "${key}" must be a number.`;
+    }
+    if (expectedType === 'object' && (typeof value !== 'object' || Array.isArray(value))) {
+      return `Invalid arguments for ${name}: argument "${key}" must be an object.`;
+    }
+  }
+
+  if (name === 'file_write') {
+    if (typeof args.path !== 'string' || !args.path.trim()) {
+      return 'Invalid arguments for file_write: "path" must be a non-empty string.';
+    }
+    if (typeof args.content !== 'string' || !args.content.trim()) {
+      return 'Invalid arguments for file_write: "content" must be a non-empty string.';
+    }
+  }
+
+  return undefined;
+}
+
 /**
  * Convert internal tool definitions to OpenAI-style native function calling format.
  */
@@ -888,6 +935,10 @@ export async function executeTool(
   const tool = TOOL_MAP.get(name);
   if (!tool) {
     return { ok: false, output: `Unknown tool: ${name}` };
+  }
+  const validationError = validateToolArguments(name, args);
+  if (validationError) {
+    return { ok: false, output: validationError };
   }
   try {
     return await tool.execute(args, ctx, progress);
