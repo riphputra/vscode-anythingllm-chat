@@ -4,8 +4,8 @@ import { Logger } from './logger';
 const API_KEY_SECRET = 'anythingllm.apiKey';
 
 /**
- * Wrapper aman untuk API key menggunakan VS Code SecretStorage.
- * API key TIDAK disimpan di settings.json (plain text).
+ * Secure wrapper for API keys using VS Code SecretStorage.
+ * API keys are never stored as plain text in settings.json.
  */
 export class SecretStore {
   constructor(private context: vscode.ExtensionContext) {}

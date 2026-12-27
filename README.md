@@ -63,6 +63,16 @@ An autonomous AI Agent for complex goals. Instead of chatting directly, the agen
 
 **Tool permission gate**: destructive tools (`file_write`, `terminal_exec`) require explicit user confirmation. Users can **Allow once**, **Always allow this session**, or **Deny**. Run `AnythingLLM: Reset Agent Tool Permissions` to clear approvals.
 
+Workspace file tools accept relative paths or absolute paths inside the first workspace folder, including case-insensitive Windows paths. Paths outside that folder and paths traversing symbolic links are rejected.
+
+**Loop protection**:
+- Successful read-only repeats (`list_directory`, `file_read`, `grep_search`) are observed but skipped after the first result.
+- Successful identical `terminal_exec` commands are skipped until a successful `file_write` changes workspace state.
+- PowerShell wrapper variants (`powershell` / `powershell.exe` / `pwsh`, profile and execution-policy switches, and equivalent `-File` path spellings) are treated as repeats of an already successful command.
+- Invalid JSON tool arguments receive parser details and guidance to escape backslashes and inner quotes. Three consecutive malformed arguments or blocked calls from repeat-success, repeat-failure, or command-prefix guards terminate early with a `loop_detected` / partial-progress result. Failed read-only calls can be retried after a mutating tool executes.
+- Silent terminal commands are explicit: success shows `STDOUT: (empty)\nExit code: 0`; silent failures show `STDOUT: (empty)\nSTDERR: (empty)\nExit code: <code>`.
+- `anythingllm.agentMaxIterations` supports 1–20 iterations (default: 5).
+
 **Usage**:
 - Toggle the 🤖 button in the Chat Panel header, or
 - Pick "Agent" from the slash command palette, or
@@ -86,6 +96,16 @@ Invoke in the VS Code Chat view (`Ctrl/Cmd+L`):
 ### 🗂️ Sidebar
 - **Workspaces** — browse and select AnythingLLM workspaces
 - **Threads** — view conversation threads in the active workspace
+
+### 🧵 Thread Synchronization
+- Creating or selecting a thread activates it for both `/ask` chat and `/agent` runs. Non-default threads use AnythingLLM's thread-specific `POST /v1/workspace/{workspaceSlug}/thread/{threadSlug}/stream-chat` route; the slug is part of the URL rather than an ignored workspace-level request field.
+- Chat history and drafts are scoped independently by workspace and thread.
+- Thread listings come from workspace details; older responses without threads fall back to workspace chat history.
+- **Clear Chat** uses the Extension Host's active thread and the Developer API's `reset: true` chat request to reset server-side LLM context for either the default or a custom thread. It clears local chat while retaining pinned messages for display, without resending those retained messages as multi-turn context. Historical messages remain visible in the AnythingLLM web UI; the API reset does not delete them. The Output channel logs the POST URL, thread slug, and response summary. Server failures and aborts are shown in the panel and local history is preserved.
+
+### 🌐 Localization
+- User-facing messages, including chat export confirmations, are in English.
+- Dates, times, and localized numeric counts use explicit `en-US` formatting for consistent display across machines.
 
 ### 📎 Editor Integration
 - Upload the active file to AnythingLLM via the editor context menu (Right-click → AnythingLLM)
@@ -216,7 +236,7 @@ Access via `File → Preferences → Settings` → search "AnythingLLM":
 | `anythingllm.uiTheme` | `auto` | Chat Panel theme: `auto` (follow VS Code), `dark`, or `light` |
 | `anythingllm.uiAccent` | `blue` | Accent color for buttons, badges, citations, agent plan: `blue` / `purple` / `green` / `orange` / `pink` |
 | `anythingllm.agentPlanner` | `react` | Planner strategy: `react` / `heuristic` / `llm` / `native` |
-| `anythingllm.agentMaxIterations` | `5` | Max ReAct iterations before the agent must synthesize a final answer (1–10) |
+| `anythingllm.agentMaxIterations` | `5` | Max ReAct iterations before the agent must synthesize a final answer (1–20) |
 | `anythingllm.multiTurnContext` | `true` | Send the last 10 messages as context to the LLM (multi-turn conversation) |
 | `anythingllm.thinkBlocksCollapsed` | `true` | Auto-collapse AI reasoning (`<think>` / chain-of-thought). Click to expand |
 | `anythingllm.showStatusBar` | `true` | Show a status bar item (active workspace + agent mode + token count) |
@@ -263,12 +283,15 @@ anythingllm-vscode/
 |---|---|---|
 | `/v1/auth` | GET | Verify API key |
 | `/v1/workspaces` | GET | List workspaces |
-| `/v1/workspace/{slug}` | GET | Workspace details |
+| `/v1/workspace/{slug}` | GET | Workspace details and threads |
 | `/v1/workspace/{slug}/stream-chat` | POST | Stream chat (SSE) |
+| `/v1/workspace/{slug}/thread/{threadSlug}/stream-chat` | POST | Stream chat for a specific thread (SSE) |
 | `/v1/workspace/{slug}/vector-search` | POST | Vector search |
 | `/v1/workspace/{slug}/update-embeddings` | POST | Embed documents into a workspace |
 | `/v1/workspace/{slug}/thread/new` | POST | Create a new thread |
-| `/v1/workspace/{slug}/chats` | GET | Chat history (proxy for thread list) |
+| `/v1/workspace/{slug}/chat` | POST | Reset default-thread LLM context with `reset: true` |
+| `/v1/workspace/{slug}/thread/{threadSlug}/chat` | POST | Reset a custom thread's LLM context with `reset: true` |
+| `/v1/workspace/{slug}/chats` | GET | Read default-thread chat history |
 | `/v1/document/upload` | POST | Upload a document |
 
 ## 🛠️ Development

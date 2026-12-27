@@ -15,16 +15,17 @@ import { toNativeToolDefinitions } from './agentTools';
 import type { ChatStreamChunk, VectorSearchResult, ChatMessage, AgentRunRecord } from './types';
 
 /**
- * Message protocol antara webview dan extension host.
+ * Message protocol between the webview and extension host.
  */
 type InboundMessage =
-  | { type: 'sendMessage'; payload: { message: string; command: string; workspaceSlug: string; agentMode: boolean; images?: Array<{ name: string; mediaType: string; data: string }> } }
+  | { type: 'sendMessage'; payload: { message: string; command: string; workspaceSlug: string; threadSlug?: string; agentMode: boolean; images?: Array<{ name: string; mediaType: string; data: string }> } }
   | { type: 'cancelRequest' }
   | { type: 'getWorkspaces' }
   | { type: 'selectWorkspace'; payload: { slug: string } }
+  | { type: 'selectThread'; payload: { workspaceSlug: string; threadSlug: string } }
   | { type: 'uploadActiveFile'; payload: { workspaceSlug: string } }
   | { type: 'vectorSearch'; payload: { query: string; workspaceSlug: string } }
-  | { type: 'newThread'; payload: { name: string; workspaceSlug: string } }
+  | { type: 'newThread'; payload: { workspaceSlug: string } }
   | { type: 'getThreads'; payload: { workspaceSlug: string } }
   | { type: 'verifyAuth' }
   | { type: 'setApiKey' }
@@ -39,7 +40,7 @@ type InboundMessage =
   | { type: 'clearApiKey' }
   // v0.3.0 new messages
   | { type: 'getHistory' }
-  | { type: 'exportChat'; payload: { format: 'md' | 'json' } }
+  | { type: 'exportChat' }
   | { type: 'togglePinMessage'; payload: { messageId: string } }
   | { type: 'loadHistory' }
   | { type: 'getWorkspaceDocuments'; payload: { workspaceSlug: string } }
@@ -82,7 +83,7 @@ interface OutboundMessage {
 }
 
 /**
- * Manager untuk Chat Panel berbasis Webview.
+ * Manager for the webview-based Chat Panel.
  */
 export class ChatPanelProvider {
   public static readonly viewType = 'anythingllmChatPanel';
@@ -168,22 +169,28 @@ export class ChatPanelProvider {
     }
     const slug = StateManager.instance.activeWorkspaceSlug;
     if (slug) {
-      this.send({ type: 'activeWorkspace', payload: { slug } });
+      this.send({
+        type: 'activeWorkspace',
+        payload: { slug, threadSlug: StateManager.instance.getActiveThreadSlug(slug) },
+      });
     }
     await this.sendSettings();
     await this.pushHistory();
   }
 
-  private async pushHistory(): Promise<void> {
-    const slug = StateManager.instance.activeWorkspaceSlug;
+  private async pushHistory(workspaceSlug?: string, threadSlug?: string): Promise<void> {
+    const slug = workspaceSlug ?? StateManager.instance.activeWorkspaceSlug;
     if (!slug) {
       this.send({ type: 'historyLoaded', payload: { messages: [] } });
       return;
     }
-    const session = await this.historyStore.getSession(slug);
+    const activeThreadSlug = threadSlug ?? StateManager.instance.getActiveThreadSlug(slug);
+    const session = await this.historyStore.getSession(slug, activeThreadSlug);
     this.send({
       type: 'historyLoaded',
       payload: {
+        workspaceSlug: slug,
+        threadSlug: activeThreadSlug,
         session: session ? {
           id: session.id,
           title: session.title,
@@ -227,9 +234,18 @@ export class ChatPanelProvider {
           break;
         case 'selectWorkspace':
           StateManager.instance.setActiveWorkspace(msg.payload.slug);
-          this.send({ type: 'activeWorkspace', payload: { slug: msg.payload.slug } });
+          this.send({
+            type: 'activeWorkspace',
+            payload: {
+              slug: msg.payload.slug,
+              threadSlug: StateManager.instance.getActiveThreadSlug(msg.payload.slug),
+            },
+          });
           await this.refreshThreads(msg.payload.slug);
-          await this.pushHistory();
+          await this.pushHistory(msg.payload.slug);
+          break;
+        case 'selectThread':
+          await this.activateThread(msg.payload.workspaceSlug, msg.payload.threadSlug);
           break;
         case 'uploadActiveFile':
           await this.handleUploadFile(msg.payload.workspaceSlug);
@@ -238,7 +254,15 @@ export class ChatPanelProvider {
           await this.handleVectorSearch(msg.payload.query, msg.payload.workspaceSlug);
           break;
         case 'newThread':
-          await this.handleNewThread(msg.payload.name, msg.payload.workspaceSlug);
+          {
+            const name = await vscode.window.showInputBox({
+              prompt: 'Enter a name for the new thread',
+              value: 'New Thread',
+            });
+            if (name !== undefined) {
+              await this.handleNewThread(name.trim() || 'New Thread', msg.payload.workspaceSlug);
+            }
+          }
           break;
         case 'getThreads':
           await this.refreshThreads(msg.payload.workspaceSlug);
@@ -256,13 +280,15 @@ export class ChatPanelProvider {
           await this.sendSettings();
           break;
         case 'clearChat':
-          this.abortController?.abort();
-          {
-            const slug = StateManager.instance.activeWorkspaceSlug;
-            if (slug) await this.historyStore.clearSession(slug);
+          if (await vscode.window.showWarningMessage(
+            'Clear local chat and reset server context for the active thread? Pinned messages and AnythingLLM web UI history will remain.',
+            { modal: true },
+            'Clear'
+          ) !== 'Clear') {
+            break;
           }
-          this.send({ type: 'chatCleared' });
-          await this.pushHistory();
+          this.abortController?.abort();
+          await this.clearActiveThread();
           break;
         case 'getActiveEditorContext':
           this.sendActiveEditorContext();
@@ -286,16 +312,32 @@ export class ChatPanelProvider {
           this.send({ type: 'settingsSaved', payload: { ok: true, message: 'Telemetry & token tracker direset.' } });
           break;
         case 'clearApiKey':
+          if (await vscode.window.showWarningMessage(
+            'Delete the API key? You will need to set it again to use the extension.',
+            { modal: true },
+            'Delete'
+          ) !== 'Delete') {
+            break;
+          }
           await this.secrets.deleteApiKey();
           this.send({ type: 'authStatus', payload: { ok: false, baseUrl: Config.baseUrl } });
-          this.send({ type: 'settingsSaved', payload: { ok: true, message: 'API Key dihapus.' } });
+          this.send({ type: 'settingsSaved', payload: { ok: true, message: 'API key removed.' } });
           break;
         // v0.3.0 new handlers
         case 'getHistory':
           await this.pushHistory();
           break;
         case 'exportChat':
-          await this.handleExportChat(msg.payload.format);
+          {
+            const choice = await vscode.window.showInformationMessage(
+              'Export chat as Markdown or JSON?',
+              'Markdown',
+              'JSON'
+            );
+            if (choice) {
+              await this.handleExportChat(choice === 'Markdown' ? 'md' : 'json');
+            }
+          }
           break;
         case 'togglePinMessage':
           await this.handleTogglePin(msg.payload.messageId);
@@ -307,7 +349,13 @@ export class ChatPanelProvider {
           await this.handleGetWorkspaceDocuments(msg.payload.workspaceSlug);
           break;
         case 'deleteDocument':
-          await this.handleDeleteDocument(msg.payload.workspaceSlug, msg.payload.docName);
+          if (await vscode.window.showWarningMessage(
+            `Delete document "${msg.payload.docName}" from the workspace?`,
+            { modal: true },
+            'Delete'
+          ) === 'Delete') {
+            await this.handleDeleteDocument(msg.payload.workspaceSlug, msg.payload.docName);
+          }
           break;
         case 'getMcpTools':
           this.send({ type: 'mcpTools', payload: { tools: this.mcpClient.getAllTools() } });
@@ -316,9 +364,15 @@ export class ChatPanelProvider {
           this.send({ type: 'agentRuns', payload: { runs: await this.agentRunHistory.listRuns() } });
           break;
         case 'clearAgentRuns':
-          await this.agentRunHistory.clearRuns();
-          this.send({ type: 'agentRuns', payload: { runs: [] } });
-          this.send({ type: 'settingsSaved', payload: { ok: true, message: 'Agent run history cleared.' } });
+          if (await vscode.window.showWarningMessage(
+            'Delete all agent run history?',
+            { modal: true },
+            'Delete'
+          ) === 'Delete') {
+            await this.agentRunHistory.clearRuns();
+            this.send({ type: 'agentRuns', payload: { runs: await this.agentRunHistory.listRuns() } });
+            this.send({ type: 'settingsSaved', payload: { ok: true, message: 'Agent run history cleared.' } });
+          }
           break;
         case 'openAgentRunsFolder':
           await this.agentRunHistory.revealInExplorer();
@@ -352,6 +406,7 @@ export class ChatPanelProvider {
     message: string;
     command: string;
     workspaceSlug: string;
+    threadSlug?: string;
     agentMode: boolean;
     images?: Array<{ name: string; mediaType: string; data: string }>;
   }): Promise<void> {
@@ -364,6 +419,12 @@ export class ChatPanelProvider {
       return;
     }
 
+    StateManager.instance.setActiveWorkspace(payload.workspaceSlug);
+    // The Extension Host owns the authoritative active thread. Use it for both
+    // /ask and /agent so stale or missing webview payloads cannot fall back to default.
+    const threadSlug = StateManager.instance.getActiveThreadSlug(payload.workspaceSlug);
+    StateManager.instance.setActiveThread(payload.workspaceSlug, threadSlug);
+
     // Persist user message
     const userMsg: ChatMessage = {
       id: newMessageId(),
@@ -374,11 +435,11 @@ export class ChatPanelProvider {
       imagePreviews: payload.images?.map((i) => `data:${i.mediaType};base64,${i.data}`),
       tokensIn: TokenTracker.estimateTokens(payload.message),
     };
-    await this.historyStore.addMessage(payload.workspaceSlug, userMsg);
+    await this.historyStore.addMessage(payload.workspaceSlug, userMsg, threadSlug);
 
     // AGENT MODE — Tier 3
     if (payload.agentMode) {
-      await this.runAgent(payload.message, payload.workspaceSlug);
+      await this.runAgent(payload.message, payload.workspaceSlug, threadSlug);
       return;
     }
 
@@ -398,7 +459,7 @@ export class ChatPanelProvider {
     // Multi-turn context
     const multiTurnEnabled = Config.section.get<boolean>('multiTurnContext', true);
     const history = multiTurnEnabled
-      ? await this.historyStore.getMultiTurnContext(payload.workspaceSlug, 10)
+      ? await this.historyStore.getMultiTurnContext(payload.workspaceSlug, 10, threadSlug)
       : undefined;
 
     this.send({ type: 'chatStart', payload: { command: payload.command } });
@@ -415,6 +476,7 @@ export class ChatPanelProvider {
         {
           message: finalMessage,
           mode: Config.chatMode,
+          threadSlug,
           history,
           images: payload.images,
         },
@@ -470,7 +532,7 @@ export class ChatPanelProvider {
         tokensIn,
         tokensOut,
       };
-      await this.historyStore.addMessage(payload.workspaceSlug, assistantMsg);
+      await this.historyStore.addMessage(payload.workspaceSlug, assistantMsg, threadSlug);
 
       this.send({
         type: 'chatDone',
@@ -507,7 +569,7 @@ export class ChatPanelProvider {
   /**
    * Run Tier 3 Agent loop with v0.3.0 enhancements.
    */
-  private async runAgent(goal: string, workspaceSlug: string): Promise<void> {
+  private async runAgent(goal: string, workspaceSlug: string, threadSlug: string): Promise<void> {
     this.abortController = new AbortController();
 
     this.send({ type: 'agentStart', payload: { goal } });
@@ -518,6 +580,7 @@ export class ChatPanelProvider {
     const options: AgentRunOptions = {
       strategy,
       maxIterations,
+      threadSlug,
       mcpCall: async (serverId, toolName, args) => {
         return this.mcpClient.callTool(serverId, toolName, args);
       },
@@ -539,13 +602,29 @@ export class ChatPanelProvider {
 
     let assistantText = '';
     let reasoning = '';
+    let usageRecorded = false;
+    const recordTokenUsage = (tokensIn?: number, tokensOut?: number): void => {
+      if (usageRecorded) return;
+      record.tokensIn = typeof tokensIn === 'number' && Number.isFinite(tokensIn) && tokensIn > 0
+        ? tokensIn
+        : TokenTracker.estimateTokens(goal);
+      record.tokensOut = typeof tokensOut === 'number' && Number.isFinite(tokensOut) && tokensOut > 0
+        ? tokensOut
+        : TokenTracker.estimateTokens(assistantText);
+      this.tokenTracker.record({
+        timestamp: Date.now(),
+        endpoint: 'agent',
+        tokensIn: record.tokensIn,
+        tokensOut: record.tokensOut,
+      });
+      usageRecorded = true;
+    };
 
     try {
       await this.agent.run(
         workspaceSlug,
         goal,
         (event) => {
-          if (this.abortController?.signal.aborted) return;
           switch (event.type) {
             case 'plan_created':
               this.send({ type: 'agentPlan', payload: event.payload });
@@ -584,9 +663,9 @@ export class ChatPanelProvider {
               break;
             }
             case 'thinking': {
-              const p = event.payload as { text: string };
+              const p = event.payload as { text: string; iteration?: number };
               reasoning += p.text;
-              this.send({ type: 'thinking', payload: { text: p.text } });
+              this.send({ type: 'thinking', payload: { text: p.text, iteration: p.iteration } });
               break;
             }
             case 'sources':
@@ -601,22 +680,26 @@ export class ChatPanelProvider {
               break;
             case 'iteration':
               this.send({ type: 'iteration', payload: event.payload });
+              record.iterations = Math.max(
+                record.iterations,
+                (event.payload as { iteration?: number }).iteration ?? 0
+              );
               break;
             case 'done': {
-              const p = event.payload as { sourcesCount?: number; iterations?: number };
+              const p = event.payload as {
+                sourcesCount?: number;
+                iterations?: number;
+                reason?: AgentRunRecord['terminationReason'];
+                tokensIn?: number;
+                tokensOut?: number;
+              };
               record.iterations = p.iterations ?? record.iterations;
               record.status = 'completed';
+              record.terminationReason = p.reason ?? 'completed';
               record.endedAt = Date.now();
               record.finalResponse = assistantText;
-              record.tokensIn = TokenTracker.estimateTokens(goal);
-              record.tokensOut = TokenTracker.estimateTokens(assistantText);
-
-              this.tokenTracker.record({
-                timestamp: Date.now(),
-                endpoint: 'agent',
-                tokensIn: record.tokensIn,
-                tokensOut: record.tokensOut,
-              });
+              record.reasoning = reasoning || undefined;
+              recordTokenUsage(p.tokensIn, p.tokensOut);
 
               // Save agent run to disk
               this.agentRunHistory.saveRun(record).catch((e) => Logger.warn('Failed to save agent run', e));
@@ -633,19 +716,30 @@ export class ChatPanelProvider {
                 tokensIn: record.tokensIn,
                 tokensOut: record.tokensOut,
               };
-              this.historyStore.addMessage(workspaceSlug, assistantMsg).catch((e) => Logger.warn('Failed to save agent msg', e));
+              this.historyStore.addMessage(workspaceSlug, assistantMsg, threadSlug).catch((e) => Logger.warn('Failed to save agent msg', e));
 
               this.send({ type: 'chatDone', payload: { sourcesCount: p.sourcesCount ?? 0, messageId: assistantMsg.id, tokensIn: record.tokensIn, tokensOut: record.tokensOut } });
               this.send({ type: 'stats', payload: this.getStats() });
               break;
             }
-            case 'error':
+            case 'error': {
               this.send({ type: 'chatError', payload: event.payload });
-              record.status = 'failed';
+              const p = event.payload as {
+                message: string;
+                reason?: AgentRunRecord['terminationReason'];
+                tokensIn?: number;
+                tokensOut?: number;
+              };
+              record.terminationReason = p.reason ?? 'failed';
+              record.status = record.terminationReason === 'stream_aborted' ? 'cancelled' : 'failed';
               record.endedAt = Date.now();
-              record.errorMessage = (event.payload as { message: string }).message;
-              this.agentRunHistory.saveRun(record).catch(() => {});
+              record.errorMessage = p.message;
+              record.finalResponse = assistantText;
+              record.reasoning = reasoning || undefined;
+              recordTokenUsage(p.tokensIn, p.tokensOut);
+              this.agentRunHistory.saveRun(record).catch((e) => Logger.warn('Failed to save partial agent run', e));
               break;
+            }
           }
         },
         this.abortController.signal,
@@ -655,9 +749,13 @@ export class ChatPanelProvider {
       const msg = err instanceof Error ? err.message : String(err);
       this.send({ type: 'chatError', payload: { message: `Agent error: ${msg}` } });
       record.status = 'failed';
+      record.terminationReason = 'failed';
       record.endedAt = Date.now();
       record.errorMessage = msg;
-      this.agentRunHistory.saveRun(record).catch(() => {});
+      record.finalResponse = assistantText;
+      record.reasoning = reasoning || undefined;
+      recordTokenUsage();
+      this.agentRunHistory.saveRun(record).catch((e) => Logger.warn('Failed to save partial agent run', e));
     } finally {
       this.abortController = undefined;
     }
@@ -682,7 +780,11 @@ export class ChatPanelProvider {
       this.send({ type: 'chatError', payload: { message: 'Please select a workspace first.' } });
       return;
     }
-    const uri = await this.historyStore.exportToFile(slug, format);
+    const uri = await this.historyStore.exportToFile(
+      slug,
+      format,
+      StateManager.instance.getActiveThreadSlug(slug)
+    );
     if (uri) {
       this.send({ type: 'exportResult', payload: { ok: true, path: uri.fsPath, format } });
       vscode.window.showInformationMessage(`Chat exported to ${uri.fsPath}`, 'Open File').then((a) => {
@@ -694,7 +796,11 @@ export class ChatPanelProvider {
   private async handleTogglePin(messageId: string): Promise<void> {
     const slug = StateManager.instance.activeWorkspaceSlug;
     if (!slug) return;
-    const pinned = await this.historyStore.togglePin(slug, messageId);
+    const pinned = await this.historyStore.togglePin(
+      slug,
+      messageId,
+      StateManager.instance.getActiveThreadSlug(slug)
+    );
     this.send({ type: 'messagePinned', payload: { messageId, pinned } });
   }
 
@@ -827,7 +933,7 @@ export class ChatPanelProvider {
     }
     const fileName = editor.document.uri.fsPath.split('/').pop() ?? 'document.txt';
     const content = new Uint8Array(Buffer.from(editor.document.getText(), 'utf-8'));
-    this.send({ type: 'progress', payload: { message: `Mengupload ${fileName}...` } });
+    this.send({ type: 'progress', payload: { message: `Uploading ${fileName}...` } });
     try {
       // Single-call upload + auto-embed via `addToWorkspaces` (AnythingLLM >= 1.6.0).
       const result = await this.client.uploadFile(content, fileName, 'text/plain', {
@@ -889,11 +995,66 @@ export class ChatPanelProvider {
     }
   }
 
+  async activateThread(workspaceSlug: string, threadSlug: string): Promise<void> {
+    StateManager.instance.setActiveWorkspace(workspaceSlug);
+    StateManager.instance.setActiveThread(workspaceSlug, threadSlug);
+    this.send({ type: 'activeWorkspace', payload: { slug: workspaceSlug, threadSlug } });
+    this.send({ type: 'activeThread', payload: { workspaceSlug, threadSlug } });
+    await this.refreshThreads(workspaceSlug);
+    await this.pushHistory(workspaceSlug, threadSlug);
+  }
+
+  async createAndActivateThread(workspaceSlug: string, name: string): Promise<void> {
+    const thread = await this.client.createThread(workspaceSlug, name || 'New Thread');
+    StateManager.instance.rememberThread(workspaceSlug, thread);
+    await this.activateThread(workspaceSlug, thread.slug);
+    this.send({
+      type: 'threadCreated',
+      payload: { workspaceSlug, slug: thread.slug, name: thread.name },
+    });
+  }
+
+  async clearActiveThread(): Promise<boolean> {
+    const workspaceSlug = StateManager.instance.activeWorkspaceSlug;
+    if (!workspaceSlug) return false;
+
+    const threadSlug = StateManager.instance.getActiveThreadSlug(workspaceSlug);
+    try {
+      await this.client.clearThreadChats(workspaceSlug, threadSlug);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const status = err instanceof AnythingLLMError ? ` (HTTP ${err.status})` : '';
+      this.send({
+        type: 'chatError',
+        payload: { message: `Failed to reset AnythingLLM thread context${status}. Local chat history was preserved. ${message}` },
+      });
+      return false;
+    }
+    try {
+      await this.historyStore.clearSession(workspaceSlug, threadSlug);
+      await this.pushHistory(workspaceSlug, threadSlug);
+      this.send({
+        type: 'chatCleared',
+        payload: {
+          workspaceSlug,
+          threadSlug,
+          message: 'Local chat was cleared and server-side LLM context was reset. Pinned messages remain here; prior messages remain visible in the AnythingLLM web UI.',
+        },
+      });
+      return true;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.send({
+        type: 'chatError',
+        payload: { message: `Server-side LLM context was reset, but clearing local chat failed: ${message}` },
+      });
+      return false;
+    }
+  }
+
   private async handleNewThread(name: string, workspaceSlug: string): Promise<void> {
     try {
-      const thread = await this.client.createThread(workspaceSlug, name || 'New Thread');
-      this.send({ type: 'threadCreated', payload: { slug: thread.slug, name: thread.name } });
-      await this.refreshThreads(workspaceSlug);
+      await this.createAndActivateThread(workspaceSlug, name);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.send({ type: 'chatError', payload: { message: `Failed to create thread: ${msg}` } });
@@ -919,7 +1080,7 @@ export class ChatPanelProvider {
       });
       clearTimeout(timeout);
       if (res.ok) {
-        this.send({ type: 'apiConnectionResult', payload: { ok: true, status: res.status, message: 'Koneksi berhasil.' } });
+        this.send({ type: 'apiConnectionResult', payload: { ok: true, status: res.status, message: 'Connection successful.' } });
       } else {
         this.send({ type: 'apiConnectionResult', payload: { ok: false, status: res.status, message: `HTTP ${res.status}` } });
       }

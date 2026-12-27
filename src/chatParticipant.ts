@@ -103,7 +103,7 @@ export class ChatParticipantHandler {
 
     await this.client.streamChat(
       workspaceSlug,
-      { message: finalPrompt, mode: Config.chatMode },
+      { message: finalPrompt, mode: Config.chatMode, threadSlug: StateManager.instance.getActiveThreadSlug(workspaceSlug) },
       (chunk: ChatStreamChunk) => {
         if (token.isCancellationRequested) return;
 
@@ -163,7 +163,7 @@ export class ChatParticipantHandler {
     let sourcesCount = 0;
     await this.client.streamChat(
       workspaceSlug,
-      { message: finalPrompt, mode: 'chat' },
+      { message: finalPrompt, mode: 'chat', threadSlug: StateManager.instance.getActiveThreadSlug(workspaceSlug) },
       (chunk) => {
         if (token.isCancellationRequested) return;
         if (chunk.textResponse) stream.markdown(chunk.textResponse);
@@ -199,7 +199,7 @@ export class ChatParticipantHandler {
     let sourcesCount = 0;
     await this.client.streamChat(
       workspaceSlug,
-      { message: finalPrompt, mode: 'chat' },
+      { message: finalPrompt, mode: 'chat', threadSlug: StateManager.instance.getActiveThreadSlug(workspaceSlug) },
       (chunk) => {
         if (token.isCancellationRequested) return;
         if (chunk.textResponse) stream.markdown(chunk.textResponse);

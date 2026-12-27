@@ -1,5 +1,26 @@
 # CHANGELOG
 
+## Unreleased
+
+### Fixed
+- Invalid JSON tool arguments now include parser details and escaping guidance; three consecutive malformed tool calls or other blocked attempts stop early with `loop_detected` and partial-progress synthesis.
+- Thread lists now use `GET /v1/workspace/{slug}` and handle array/object workspace responses and blank thread names, with a chat-history fallback for older responses.
+- Workspace file tools now resolve absolute and relative paths inside the workspace correctly, including Windows drive-letter casing, and reject paths outside the workspace or through symbolic links.
+- Failed read-only calls are now guarded against identical retries, and all repeat-failure and command-prefix blocks count toward the three-strike `loop_detected` stop.
+- `/ask` and `/agent` now route non-default threads through `POST /v1/workspace/{workspaceSlug}/thread/{threadSlug}/stream-chat`; AnythingLLM ignores a `threadSlug` placed in the workspace-level stream-chat body. Default-thread requests continue to use `POST /v1/workspace/{workspaceSlug}/stream-chat`.
+- New thread slugs are extracted from either top-level or nested API responses, trimmed without changing their case, and saved as the active thread before Chat Panel thread/history refreshes.
+- Thread-scoped local history and drafts no longer collide across workspaces or threads.
+- Clear Chat now uses the Developer API's `reset: true` chat request to reset LLM context for the default or active custom thread, then clears local chat except pinned messages. Prior messages remain visible in the AnythingLLM web UI. Server errors are logged with method, status, and full URL and surfaced without clearing local history.
+- Clear Chat uses the Extension Host's active thread and logs the reset URL, thread slug, and response summary. Abort responses are treated as failures; pinned messages retained after clearing are excluded from later multi-turn context.
+- Remaining mixed-language settings descriptions and chat/status text have been normalized to English across the Settings tabs and Chat Panel.
+- Fixed the chat export confirmation's remaining Indonesian text and made token-count number formatting explicitly `en-US`; date and time display already uses the same locale.
+
+### Added
+- ReAct loop guards detect repeated successful read-only calls and repeated successful `terminal_exec` commands, including PowerShell executable, wrapper-switch, and `-File` path variants. Successful `file_write` calls invalidate the command caches, and three consecutive blocked repeats stop with partial progress.
+- Silent `terminal_exec` results now include `STDOUT: (empty)` and, for failures, `STDERR: (empty)` markers.
+- The `anythingllm.agentMaxIterations` configuration ceiling is now 20.
+- Regression coverage verifies `/ask` sends a newly created thread slug and that new-thread notices remain in English.
+
 ## [1.1.3] - 2026-06-25
 
 ### Fixed — Upload flow graceful handling
@@ -98,7 +119,7 @@
 
 ### Added — Configuration
 - `anythingllm.agentPlanner` (`react` / `heuristic` / `llm` / `native`, default `react`)
-- `anythingllm.agentMaxIterations` (1–10, default `5`)
+- `anythingllm.agentMaxIterations` (1–20, default `5`)
 - `anythingllm.multiTurnContext` (boolean, default `true`)
 - `anythingllm.thinkBlocksCollapsed` (boolean, default `true`)
 - `anythingllm.showStatusBar` (boolean, default `true`)

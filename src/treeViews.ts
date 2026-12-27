@@ -99,11 +99,13 @@ export class ThreadTreeItem extends vscode.TreeItem {
     public readonly workspaceSlug: string
   ) {
     super(name, vscode.TreeItemCollapsibleState.None);
-    this.id = `thread-${slug}`;
+    this.id = `thread-${workspaceSlug}-${slug}`;
     this.description = slug.slice(0, 8);
     this.tooltip = `Thread: ${name}\nSlug: ${slug}`;
     this.contextValue = 'thread';
-    this.iconPath = new vscode.ThemeIcon('comment-discussion');
+    const active = StateManager.instance.getActiveThreadSlug(workspaceSlug) === slug;
+    this.iconPath = new vscode.ThemeIcon(active ? 'comment-discussion' : 'comment');
+    if (active) this.description = `✓ ${this.description}`;
   }
 }
 
@@ -130,7 +132,23 @@ export class ThreadTreeDataProvider
 
     try {
       const threads = await this.client.listThreads(slug);
-      return threads.map((t) => new ThreadTreeItem(t.slug, t.name, slug));
+      const knownThreads = StateManager.instance.getKnownThreads(slug);
+      const allThreads = new Map<string, { slug: string; name: string; createdAt: string }>();
+      allThreads.set('default', { slug: 'default', name: 'Default', createdAt: '' });
+      for (const thread of [...threads, ...knownThreads]) {
+        allThreads.set(thread.slug, {
+          slug: thread.slug,
+          name: thread.name,
+          createdAt: thread.createdAt ?? '',
+        });
+      }
+      const activeSlug = StateManager.instance.getActiveThreadSlug(slug);
+      if (!allThreads.has(activeSlug)) {
+        allThreads.set(activeSlug, { slug: activeSlug, name: activeSlug, createdAt: '' });
+      }
+      return Array.from(allThreads.values()).map((thread) =>
+        new ThreadTreeItem(thread.slug, thread.name, slug)
+      );
     } catch (err) {
       Logger.error('Failed to load threads', err);
       return [];

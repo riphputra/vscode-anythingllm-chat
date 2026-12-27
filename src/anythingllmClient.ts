@@ -64,7 +64,7 @@ export class AnythingLLMClient {
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
-  // Core HTTP dengan retry & timeout
+  // Core HTTP with retries and timeouts
   // ─────────────────────────────────────────────────────────────────────────────
 
   private async request<T>(
@@ -75,6 +75,7 @@ export class AnythingLLMClient {
       headers?: Record<string, string>;
       signal?: AbortSignal;
       parseJson?: boolean;
+      onResponse?: (response: Response) => Promise<void>;
     } = {}
   ): Promise<T> {
     const url = `${this.baseUrl}${path}`;
@@ -125,6 +126,7 @@ export class AnythingLLMClient {
 
         const response = await fetch(url, fetchOptions);
         clearTimeout(timeoutHandle);
+        if (options.onResponse) await options.onResponse(response);
 
         // Retry on 5xx and 429
         if ((response.status >= 500 || response.status === 429) && !isLast) {
@@ -255,42 +257,155 @@ export class AnythingLLMClient {
     return res.workspace;
   }
 
-  /** List threads in a workspace (GET /v1/workspace/{slug}/threads — falls back to chat history) */
+  /** List threads in a workspace, falling back to chat history on older servers. */
   async listThreads(slug: string): Promise<AnythingLLMThread[]> {
-    // AnythingLLM does not have a stable list-thread endpoint across versions.
-    // We use chat history as a proxy.
-    try {
-      const res = await this.request<{
-        history: Array<{ threadSlug?: string; createdAt: string; prompt: string }>;
-      }>('GET', `/v1/workspace/${encodeURIComponent(slug)}/chats`);
-      const threads = new Map<string, AnythingLLMThread>();
-      for (const h of res.history ?? []) {
-        if (h.threadSlug && !threads.has(h.threadSlug)) {
-          threads.set(h.threadSlug, {
-            slug: h.threadSlug,
-            name: h.prompt.slice(0, 60),
-            createdAt: h.createdAt,
-          });
-        }
-      }
-      return Array.from(threads.values());
-    } catch {
-      return [];
+    type ApiThread = Omit<Partial<AnythingLLMThread>, 'name'> & { name?: string | null };
+    type WorkspaceWithThreads = { threads?: ApiThread[] | null };
+    const workspacePath = `/v1/workspace/${encodeURIComponent(slug)}`;
+    const res = await this.request<{
+      workspace?: WorkspaceWithThreads | WorkspaceWithThreads[] | null;
+    }>('GET', workspacePath);
+    const workspace = Array.isArray(res.workspace) ? res.workspace[0] : res.workspace;
+    if (!workspace || typeof workspace !== 'object') {
+      throw new Error(`AnythingLLM returned an invalid workspace response for "${slug}".`);
     }
+    if (workspace.threads != null && !Array.isArray(workspace.threads)) {
+      throw new Error(`AnythingLLM returned an invalid thread list for workspace "${slug}".`);
+    }
+    if (workspace.threads?.length) {
+      return workspace.threads
+        .filter((thread): thread is ApiThread & { slug: string } =>
+          !!thread && typeof thread.slug === 'string' && !!thread.slug.trim()
+        )
+        .map((thread) => {
+          const threadSlug = thread.slug.trim();
+          return {
+            slug: threadSlug,
+            name: typeof thread.name === 'string' && thread.name.trim() ? thread.name : threadSlug,
+            createdAt: thread.createdAt ?? '',
+            lastUpdatedAt: thread.lastUpdatedAt,
+            workspaceId: thread.workspaceId,
+          };
+        });
+    }
+
+    const history = await this.request<{
+      history?: Array<{ threadSlug?: string; createdAt: string; prompt: string }>;
+    }>('GET', `${workspacePath}/chats`);
+    const threads = new Map<string, AnythingLLMThread>();
+    for (const chat of history.history ?? []) {
+      const threadSlug = chat.threadSlug?.trim();
+      if (threadSlug && !threads.has(threadSlug)) {
+        threads.set(threadSlug, {
+          slug: threadSlug,
+          name: chat.prompt.slice(0, 60),
+          createdAt: chat.createdAt,
+        });
+      }
+    }
+    return Array.from(threads.values());
   }
 
   /** Create a new thread (POST /v1/workspace/{slug}/thread/new) */
   async createThread(slug: string, name?: string): Promise<AnythingLLMThread> {
-    const res = await this.request<{ thread: AnythingLLMThread }>(
+    const res = await this.request<{
+      slug?: string;
+      name?: string;
+      createdAt?: string;
+      thread?: Partial<AnythingLLMThread> & { slug?: string; name?: string };
+    }>(
       'POST',
       `/v1/workspace/${encodeURIComponent(slug)}/thread/new`,
       { body: { name: name ?? 'New Thread' } }
     );
-    return res.thread;
+    const threadSlug = [res.thread?.slug, res.slug]
+      .find((candidate) => typeof candidate === 'string' && !!candidate.trim())
+      ?.trim();
+    if (!threadSlug) {
+      throw new AnythingLLMError(
+        'AnythingLLM created a thread but did not return a thread slug.',
+        200,
+        '/thread/new'
+      );
+    }
+    return {
+      slug: threadSlug,
+      name: res.thread?.name ?? res.name ?? name ?? 'New Thread',
+      createdAt: res.thread?.createdAt ?? res.createdAt ?? new Date().toISOString(),
+    };
+  }
+
+  /** Reset the LLM context without deleting the thread's server-side history. */
+  async clearThreadChats(
+    workspaceSlug: string,
+    threadSlug?: string
+  ): Promise<void> {
+    const workspacePath = `/v1/workspace/${encodeURIComponent(workspaceSlug)}`;
+    const normalizedThreadSlug = threadSlug?.trim();
+    const resetPath = normalizedThreadSlug && normalizedThreadSlug !== 'default'
+      ? `${workspacePath}/thread/${encodeURIComponent(normalizedThreadSlug)}/chat`
+      : `${workspacePath}/chat`;
+    const resetUrl = `${this.baseUrl}${resetPath}`;
+    const resetThread = normalizedThreadSlug || 'default';
+    Logger.info(`Clear Chat POST ${resetUrl} threadSlug=${JSON.stringify(resetThread)}`);
+    let responseLogged = false;
+    try {
+      const response = await this.request<Response>('POST', resetPath, {
+        body: { message: '', mode: 'chat', reset: true },
+        parseJson: false,
+        onResponse: async (received) => {
+          let summary: { type: unknown; textResponse: unknown; error: unknown };
+          try {
+            const body: unknown = await received.clone().json();
+            if (!body || typeof body !== 'object' || Array.isArray(body)) {
+              throw new Error('Invalid reset response');
+            }
+            summary = {
+              type: 'type' in body ? body.type : null,
+              textResponse: 'textResponse' in body ? body.textResponse : null,
+              error: 'error' in body ? body.error : null,
+            };
+          } catch {
+            summary = { type: null, textResponse: null, error: 'Invalid or non-JSON response' };
+          }
+          Logger.info(`Clear Chat POST ${resetUrl} threadSlug=${JSON.stringify(resetThread)} HTTP ${received.status} response=${JSON.stringify(summary)}`);
+          responseLogged = true;
+        },
+      });
+      let payload: unknown;
+      try {
+        payload = await response.json();
+      } catch {
+        throw new AnythingLLMError('AnythingLLM returned an invalid reset response.', response.status, resetPath);
+      }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        throw new AnythingLLMError('AnythingLLM returned an invalid reset response.', response.status, resetPath);
+      }
+      const summary = {
+        type: 'type' in payload ? payload.type : null,
+        textResponse: 'textResponse' in payload ? payload.textResponse : null,
+        error: 'error' in payload ? payload.error : null,
+      };
+      if ('error' in payload && payload.error) {
+        const detail = typeof payload.error === 'string' ? payload.error : JSON.stringify(payload.error);
+        throw new AnythingLLMError(`AnythingLLM rejected the context reset: ${detail}`, response.status, resetPath);
+      }
+      if (summary.type === 'abort') {
+        throw new AnythingLLMError('AnythingLLM aborted the context reset.', response.status, resetPath);
+      }
+    } catch (err) {
+      const status = err instanceof AnythingLLMError ? `HTTP ${err.status}` : 'request failed';
+      if (!responseLogged) {
+        const message = err instanceof Error ? err.message : String(err);
+        Logger.info(`Clear Chat POST ${resetUrl} threadSlug=${JSON.stringify(resetThread)} ${status} response=${JSON.stringify({ type: null, textResponse: null, error: message })}`);
+      }
+      Logger.error(`Clear Chat POST ${resetUrl} failed (${status}).`, err);
+      throw err;
+    }
   }
 
   /**
-   * Stream chat to workspace (POST /v1/workspace/{slug}/stream-chat)
+   * Stream chat to the default workspace thread or a specific workspace thread.
    * AnythingLLM returns Server-Sent Events (SSE).
    * The callback is invoked for each chunk.
    */
@@ -300,14 +415,18 @@ export class AnythingLLMClient {
     onChunk: (chunk: ChatStreamChunk) => void,
     signal?: AbortSignal
   ): Promise<void> {
-    const url = `${this.baseUrl}/v1/workspace/${encodeURIComponent(workspaceSlug)}/stream-chat`;
+    const threadSlug = options.threadSlug.trim();
+    if (!threadSlug) throw new Error('Cannot send a chat request without an active thread slug.');
+    const threadPath = threadSlug === 'default'
+      ? ''
+      : `/thread/${encodeURIComponent(threadSlug)}`;
+    const url = `${this.baseUrl}/v1/workspace/${encodeURIComponent(workspaceSlug)}${threadPath}/stream-chat`;
     const apiKey = await this.apiKeyProvider();
 
     const body: Record<string, unknown> = {
       message: options.message,
       mode: options.mode ?? Config.chatMode,
     };
-    if (options.threadSlug) body.threadSlug = options.threadSlug;
     if (options.sessionId) body.sessionId = options.sessionId;
     if (options.attachments) body.attachments = options.attachments;
     if (options.history && options.history.length > 0) {
@@ -328,10 +447,15 @@ export class AnythingLLMClient {
     let lastError: unknown;
 
     while (attempt <= this.maxRetries) {
+      let timedOut = false;
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
       try {
         const controller = new AbortController();
-        const timeoutHandle = setTimeout(
-          () => controller.abort(),
+        timeoutHandle = setTimeout(
+          () => {
+            timedOut = true;
+            controller.abort();
+          },
           this.timeoutMs
         );
         if (signal) {
@@ -351,8 +475,6 @@ export class AnythingLLMClient {
           signal: controller.signal,
         });
 
-        clearTimeout(timeoutHandle);
-
         if (response.status >= 500 || response.status === 429) {
           if (attempt === this.maxRetries) {
             const txt = await response.text().catch(() => '');
@@ -362,6 +484,8 @@ export class AnythingLLMClient {
               '/stream-chat'
             );
           }
+          clearTimeout(timeoutHandle);
+          timeoutHandle = undefined;
           const delay = this.calculateBackoff(attempt, response.headers.get('Retry-After'));
           Logger.warn(`HTTP ${response.status}, retrying in ${delay}ms`);
           await this.sleep(delay);
@@ -382,6 +506,8 @@ export class AnythingLLMClient {
         }
 
         await this.parseSSEStream(response, onChunk);
+        clearTimeout(timeoutHandle);
+        timeoutHandle = undefined;
 
         Telemetry.log({
           type: 'success',
@@ -390,6 +516,7 @@ export class AnythingLLMClient {
         });
         return;
       } catch (err) {
+        if (timeoutHandle) clearTimeout(timeoutHandle);
         lastError = err;
         if (err instanceof AnythingLLMError) {
           if (!err.isServerError() && !err.isRateLimited()) {
@@ -411,9 +538,18 @@ export class AnythingLLMClient {
             throw err;
           }
         } else if (err instanceof Error && err.name === 'AbortError') {
-          // Cancelled by the user — do not throw
-          Logger.info('stream-chat aborted by user');
-          return;
+          if (signal?.aborted) {
+            Logger.info('stream-chat aborted by user');
+            return;
+          }
+          if (timedOut) {
+            throw new AnythingLLMError(
+              `Request timeout after ${this.timeoutMs}ms`,
+              408,
+              '/stream-chat'
+            );
+          }
+          throw new AnythingLLMError('Stream aborted unexpectedly.', 408, '/stream-chat');
         }
         const delay = this.calculateBackoff(attempt);
         Logger.warn(`Stream error, retrying in ${delay}ms: ${err}`);

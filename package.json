@@ -373,7 +373,7 @@
           "type": "number",
           "default": 5,
           "minimum": 1,
-          "maximum": 10,
+          "maximum": 20,
           "description": "Maximum ReAct loop iterations before the agent is forced to synthesize a final answer."
         },
         "anythingllm.multiTurnContext": {
@@ -472,7 +472,7 @@
     "watch:esbuild": "node esbuild.js --watch",
     "watch:tsc": "tsc --noEmit --watch --preserverWatchOutput",
     "lint": "eslint src --ext ts",
-    "test": "vscode-test"
+    "test": "tsc && vscode-test"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.10",

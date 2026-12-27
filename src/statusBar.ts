@@ -69,7 +69,7 @@ export class StatusBar {
       `Status: ${this.streaming ? 'streaming…' : 'idle'}`,
     ];
     if (this.todayTokens > 0) {
-      lines.push(`Tokens today: ${this.todayTokens.toLocaleString()}`);
+      lines.push(`Tokens today: ${this.todayTokens.toLocaleString('en-US')}`);
     }
     lines.push('', 'Click to open Chat Panel');
     return lines.join('\n');

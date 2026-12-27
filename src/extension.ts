@@ -105,6 +105,14 @@ export function activate(context: vscode.ExtensionContext): void {
   // ─── Chat Panel (Webview) ──────────────────────────────────────────────
   const chatPanel = ChatPanelProvider.getInstance(context, client, secrets);
   context.subscriptions.push(
+    threadView.onDidChangeSelection(({ selection }) => {
+      const thread = selection[0];
+      if (thread) {
+        void chatPanel.activateThread(thread.workspaceSlug, thread.slug);
+      }
+    })
+  );
+  context.subscriptions.push(
     vscode.commands.registerCommand('anythingllm.openChatPanel', () => {
       chatPanel.show();
     })
@@ -226,6 +234,9 @@ export function activate(context: vscode.ExtensionContext): void {
       Logger.info(`Active workspace changed: ${slug}`);
       threadTreeProvider.refresh();
     })
+  );
+  context.subscriptions.push(
+    StateManager.instance.onDidChangeThread(() => threadTreeProvider.refresh())
   );
 
   // ─── Auto-load workspace list if API key already present ───────────────
