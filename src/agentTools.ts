@@ -1,4 +1,6 @@
 import * as vscode from 'vscode';
+import * as path from 'path';
+import { createHash } from 'crypto';
 import { AnythingLLMClient } from './anythingllmClient';
 import { isAnythingLLMError } from './agent';
 import { Logger } from './logger';
@@ -21,6 +23,7 @@ export interface ToolContext {
   workspaceSlug: string;
   client: AnythingLLMClient;
   signal?: AbortSignal;
+  shell?: string;
   /** MCP call function (provided by MCP client) */
   mcpCall?: (serverId: string, toolName: string, args: Record<string, unknown>) => Promise<string>;
 }
@@ -64,11 +67,46 @@ function asNumber(v: unknown, fallback = 0): number {
   return typeof v === 'number' && !isNaN(v) ? v : fallback;
 }
 
-async function readFileContent(uri: vscode.Uri, maxBytes = 100_000): Promise<string> {
+async function resolveWorkspacePath(targetPath: string): Promise<vscode.Uri> {
+  const root = vscode.workspace.workspaceFolders?.[0]?.uri;
+  if (!root) throw new Error('No workspace folder open.');
+
+  const isFile = root.scheme === 'file';
+  const pathApi = isFile ? path : path.posix;
+  const rootPath = pathApi.resolve(isFile ? root.fsPath : root.path);
+  const resolved = pathApi.resolve(rootPath, targetPath);
+  const compareRoot = isFile && process.platform === 'win32' ? rootPath.toLowerCase() : rootPath;
+  const compareTarget = isFile && process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  const relative = pathApi.relative(compareRoot, compareTarget);
+  if (relative === '..' || relative.startsWith(`..${pathApi.sep}`) || pathApi.isAbsolute(relative)) {
+    throw new Error('Path is outside the workspace folder.');
+  }
+
+  const parts = pathApi.relative(rootPath, resolved).split(pathApi.sep).filter(Boolean);
+  let current = root;
+  for (const part of parts) {
+    current = vscode.Uri.joinPath(current, part);
+    try {
+      const stat = await vscode.workspace.fs.stat(current);
+      if ((stat.type & vscode.FileType.SymbolicLink) !== 0) {
+        throw new Error('Symbolic links are not allowed in workspace tool paths.');
+      }
+    } catch (err) {
+      if (err instanceof vscode.FileSystemError && err.code === 'FileNotFound') break;
+      throw err;
+    }
+  }
+  return current.with({ path: isFile ? vscode.Uri.file(resolved).path : resolved });
+}
+
+async function readFileContent(uri: vscode.Uri, maxBytes = 100_000): Promise<{ content: string; complete: boolean }> {
   const stat = await vscode.workspace.fs.stat(uri);
   const bytes = Math.min(stat.size, maxBytes);
   const buf = await vscode.workspace.fs.readFile(uri);
-  return Buffer.from(buf.slice(0, bytes)).toString('utf-8');
+  return {
+    content: Buffer.from(buf.slice(0, bytes)).toString('utf-8'),
+    complete: stat.size <= maxBytes,
+  };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -93,17 +131,15 @@ const fileReadTool: AgentTool = {
     progress?.(`Reading ${rawPath}...`);
 
     try {
-      let uri: vscode.Uri;
-      if (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {
-        uri = vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, rawPath);
-      } else {
-        uri = vscode.Uri.file(rawPath);
-      }
+      const uri = await resolveWorkspacePath(rawPath);
 
-      const content = await readFileContent(uri, asNumber(args.maxBytes, 100_000));
+      const { content, complete } = await readFileContent(uri, asNumber(args.maxBytes, 100_000));
       return {
         ok: true,
         output: `--- ${rawPath} (${content.length} chars) ---\n${truncate(content, 50_000)}`,
+        structured: complete
+          ? { contentHash: createHash('sha256').update(content, 'utf8').digest('hex') }
+          : undefined,
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -138,18 +174,23 @@ const fileWriteTool: AgentTool = {
 
     progress?.(`Preparing to write ${rawPath}...`);
 
+    let uri: vscode.Uri;
+    try {
+      uri = await resolveWorkspacePath(rawPath);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, output: `Failed to write ${rawPath}: ${msg}` };
+    }
+
     // Get diff preview for permission dialog
     let existingContent = '';
     try {
-      let uri: vscode.Uri;
-      if (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {
-        uri = vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, rawPath);
-      } else {
-        uri = vscode.Uri.file(rawPath);
+      existingContent = (await readFileContent(uri, 500_000)).content;
+    } catch (err) {
+      if (!(err instanceof vscode.FileSystemError) || err.code !== 'FileNotFound') {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { ok: false, output: `Failed to read ${rawPath} before writing: ${msg}` };
       }
-      existingContent = await readFileContent(uri, 500_000);
-    } catch {
-      // File doesn't exist yet — that's OK
     }
 
     const diffPreview = existingContent
@@ -170,13 +211,7 @@ const fileWriteTool: AgentTool = {
 
     progress?.(`Writing ${rawPath}...`);
     try {
-      let uri: vscode.Uri;
-      if (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {
-        uri = vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, rawPath);
-      } else {
-        uri = vscode.Uri.file(rawPath);
-      }
-
+      uri = await resolveWorkspacePath(rawPath);
       const buf = Buffer.from(content, 'utf-8');
       await vscode.workspace.fs.writeFile(uri, new Uint8Array(buf));
 
@@ -335,12 +370,7 @@ const findReferencesTool: AgentTool = {
 
     progress?.(`Finding references at ${file}:${line}:${character}...`);
     try {
-      let uri: vscode.Uri;
-      if (vscode.workspace.workspaceFolders?.[0]) {
-        uri = vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, file);
-      } else {
-        uri = vscode.Uri.file(file);
-      }
+      const uri = await resolveWorkspacePath(file);
 
       const pos = new vscode.Position(line, character);
       const refs = await vscode.commands.executeCommand<vscode.Location[]>(
@@ -414,6 +444,7 @@ const terminalExecTool: AgentTool = {
       const result = await new Promise<{ stdout: string; stderr: string; code: number }>((resolve) => {
         const child = exec(command, {
           cwd,
+          shell: _ctx.shell,
           maxBuffer: 5 * 1024 * 1024,
           timeout: timeoutMs,
         }, (err, stdout, stderr) => {
@@ -427,13 +458,16 @@ const terminalExecTool: AgentTool = {
       });
 
       let out = '';
-      if (result.stdout) out += `STDOUT:\n${truncate(result.stdout, 20_000)}\n`;
-      if (result.stderr) out += `STDERR:\n${truncate(result.stderr, 10_000)}\n`;
+      if (result.stdout.trim()) out += `STDOUT:\n${truncate(result.stdout, 20_000)}\n`;
+      if (result.stderr.trim()) out += `STDERR:\n${truncate(result.stderr, 10_000)}\n`;
+      if (!result.stdout.trim()) out += 'STDOUT: (empty)\n';
+      if (result.code !== 0 && !result.stderr.trim()) out += 'STDERR: (empty)\n';
       out += `Exit code: ${result.code}`;
 
       return {
         ok: result.code === 0,
         output: out,
+        structured: { stdoutEmpty: !result.stdout.trim() },
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -539,10 +573,11 @@ const runDiagnosticsTool: AgentTool = {
     const severity = asString(args.severity, 'all');
 
     let targetUri: vscode.Uri | undefined;
-    if (file) {
-      targetUri = vscode.workspace.workspaceFolders?.[0]
-        ? vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, file)
-        : vscode.Uri.file(file);
+    try {
+      targetUri = file ? await resolveWorkspacePath(file) : undefined;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, output: `Failed to get diagnostics for ${file}: ${msg}` };
     }
 
     // VS Code API:
@@ -655,9 +690,7 @@ const openFileTool: AgentTool = {
     if (!path) return { ok: false, output: 'Path is required.' };
     progress?.(`Opening ${path}...`);
     try {
-      const uri = vscode.workspace.workspaceFolders?.[0]
-        ? vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, path)
-        : vscode.Uri.file(path);
+      const uri = await resolveWorkspacePath(path);
       const line = asNumber(args.line, 1) - 1;
       const col = asNumber(args.column, 1) - 1;
       await vscode.window.showTextDocument(uri, {
@@ -682,7 +715,7 @@ const listDirectoryTool: AgentTool = {
   parameters: {
     type: 'object',
     properties: {
-      path: { type: 'string', default: '.', description: 'Relative path within workspace' },
+      path: { type: 'string', default: '.', description: 'Relative or absolute path within workspace' },
       recursive: { type: 'boolean', default: false },
       maxEntries: { type: 'number', default: 200 },
     },
@@ -695,10 +728,7 @@ const listDirectoryTool: AgentTool = {
     progress?.(`Listing ${relPath}...`);
 
     try {
-      const rootUri = vscode.workspace.workspaceFolders?.[0]?.uri;
-      if (!rootUri) return { ok: false, output: 'No workspace folder open.' };
-
-      const targetUri = vscode.Uri.joinPath(rootUri, relPath);
+      const targetUri = await resolveWorkspacePath(relPath);
       const entries = await vscode.workspace.fs.readDirectory(targetUri);
 
       const lines: string[] = [];

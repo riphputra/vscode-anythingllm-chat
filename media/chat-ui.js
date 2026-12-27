@@ -22,8 +22,10 @@
   const state = {
     activeCommand: 'ask',
     activeWorkspaceSlug: '',
+    activeThreadSlug: 'default',
     workspaces: [],
     threads: [],
+    threadDrafts: {},
     isStreaming: false,
     agentMode: false,
     currentAssistantMessageEl: null,
@@ -46,6 +48,9 @@
   if (savedState.theme) state.config.theme = savedState.theme;
   if (savedState.accent) state.config.accent = savedState.accent;
   if (typeof savedState.agentMode === 'boolean') state.agentMode = savedState.agentMode;
+  if (savedState.threadDrafts && typeof savedState.threadDrafts === 'object') {
+    state.threadDrafts = savedState.threadDrafts;
+  }
 
   const vscode = persisted || acquireVsCodeApi();
 
@@ -198,14 +203,44 @@
       theme: state.config.theme,
       accent: state.config.accent,
       agentMode: state.agentMode,
+      threadDrafts: state.threadDrafts,
     });
+  }
+
+  function conversationKey(workspaceSlug, threadSlug) {
+    return `${workspaceSlug}\u0000${threadSlug || 'default'}`;
+  }
+
+  function saveCurrentDraft() {
+    if (!state.activeWorkspaceSlug || !els.input) return;
+    state.threadDrafts[conversationKey(state.activeWorkspaceSlug, state.activeThreadSlug)] = els.input.value;
+    persistUiState();
+  }
+
+  function setActiveConversation(workspaceSlug, threadSlug) {
+    const nextThreadSlug = threadSlug || 'default';
+    const changed = state.activeWorkspaceSlug !== workspaceSlug || state.activeThreadSlug !== nextThreadSlug;
+    if (changed) {
+      saveCurrentDraft();
+      state.activeWorkspaceSlug = workspaceSlug;
+      state.activeThreadSlug = nextThreadSlug;
+      if (els.input) {
+        els.input.value = state.threadDrafts[conversationKey(workspaceSlug, nextThreadSlug)] || '';
+        autoResize();
+      }
+    }
+    if (workspaceSlug) {
+      state.activeWorkspaceSlug = workspaceSlug;
+      state.activeThreadSlug = nextThreadSlug;
+    }
+    persistUiState();
   }
 
   // ──────────────────────────────────────────────────────────────────────────
   // Message rendering
   // ──────────────────────────────────────────────────────────────────────────
   function now() {
-    return new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+    return new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
   }
 
   function createMessageEl(role, content, command) {
@@ -222,7 +257,7 @@
 
     const header = document.createElement('div');
     header.className = 'message-header';
-    const roleLabel = role === 'user' ? 'Anda' : role === 'assistant' ? 'AnythingLLM' : role === 'error' ? 'Error' : 'System';
+    const roleLabel = role === 'user' ? 'You' : role === 'assistant' ? 'AnythingLLM' : role === 'error' ? 'Error' : 'System';
     header.innerHTML = `<span class="message-role">${roleLabel}</span>` +
       (command ? `<span class="message-command-tag">/${command}</span>` : '') +
       `<span class="message-time">${now()}</span>`;
@@ -379,6 +414,7 @@
 
     // Clear input
     els.input.value = '';
+    saveCurrentDraft();
     autoResize();
 
     // Send to extension
@@ -388,6 +424,7 @@
         message: text,
         command: state.activeCommand,
         workspaceSlug: state.activeWorkspaceSlug,
+        threadSlug: state.activeThreadSlug,
         agentMode: state.agentMode,
         images: state.pendingImages && state.pendingImages.length > 0 ? state.pendingImages : undefined,
       },
@@ -398,13 +435,13 @@
     renderImagePreviews();
 
     if (state.agentMode) {
-      showProgress('🤖 Agent merencanakan langkah...');
+      showProgress('🤖 Agent is planning the next steps...');
     } else if (state.activeCommand === 'upload') {
-      showProgress('Mengupload file...');
+      showProgress('Uploading file...');
     } else if (state.activeCommand === 'search') {
       showProgress('Searching documents...');
     } else {
-      showProgress('Menunggu response...');
+      showProgress('Waiting for response...');
     }
   }
 
@@ -435,9 +472,13 @@
         break;
 
       case 'activeWorkspace':
-        state.activeWorkspaceSlug = msg.payload.slug;
+        setActiveConversation(msg.payload.slug, msg.payload.threadSlug);
         els.workspaceSelect.value = msg.payload.slug;
         updateActionButtons();
+        break;
+
+      case 'activeThread':
+        setActiveConversation(msg.payload.workspaceSlug, msg.payload.threadSlug);
         break;
 
       case 'threadsList':
@@ -582,7 +623,12 @@
         break;
 
       case 'threadCreated':
-        appendMessage('system', `🧵 Thread baru dibuat: ${msg.payload.name}`);
+        if (msg.payload.slug) {
+          state.threads = state.threads.filter((thread) => thread.slug !== msg.payload.slug);
+          state.threads.push({ slug: msg.payload.slug, name: msg.payload.name });
+          setActiveConversation(msg.payload.workspaceSlug || state.activeWorkspaceSlug, msg.payload.slug);
+        }
+        appendMessage('system', `🧵 New thread created: ${msg.payload.name}`);
         break;
 
       case 'editorContext':
@@ -646,24 +692,35 @@
         break;
 
       case 'chatCleared':
-        els.messages.innerHTML = '';
-        els.messages.innerHTML = `
-          <div class="welcome">
-            <div class="welcome-icon">⚡</div>
-            <h2>Chat Dibersihkan</h2>
-            <p>Mulai percakapan baru dengan AnythingLLM.</p>
-          </div>`;
+        state.threadDrafts[conversationKey(msg.payload.workspaceSlug, msg.payload.threadSlug)] = '';
+        persistUiState();
+        if (msg.payload.workspaceSlug !== state.activeWorkspaceSlug ||
+            msg.payload.threadSlug !== state.activeThreadSlug) break;
+        if (els.input) els.input.value = '';
+        if (els.input) autoResize();
         state.currentAssistantMessageEl = null;
         state.agentSteps.clear();
+        appendMessage('system', msg.payload.message);
+        break;
+
+      case 'chatWarning':
+        appendMessage('error', `⚠️ ${msg.payload.message}`);
         break;
 
       // ── v0.3.0 new inbound messages ─────────────────────────────────────────
       case 'thinking':
-        // Append reasoning to current think block (collapsible)
-        handleThinkingChunk(msg.payload.text);
+        // Keep ReAct iteration reasoning in separate collapsible blocks.
+        handleThinkingChunk(msg.payload.text, msg.payload.iteration);
         break;
 
       case 'historyLoaded':
+        if (
+          msg.payload.workspaceSlug &&
+          (msg.payload.workspaceSlug !== state.activeWorkspaceSlug ||
+            (msg.payload.threadSlug || 'default') !== state.activeThreadSlug)
+        ) {
+          break;
+        }
         handleHistoryLoaded(msg.payload.session);
         break;
 
@@ -690,7 +747,7 @@
         break;
 
       case 'exportResult':
-        appendMessage('system', `💾 Chat diekspor ke: ${msg.payload.path}`);
+        appendMessage('system', `💾 Chat exported to: ${msg.payload.path}`);
         break;
 
       case 'mcpTools':
@@ -723,9 +780,9 @@
         `<option value="${w.slug}"${w.slug === activeSlug ? ' selected' : ''}>${escapeHtml(w.name)} (${w.documents} docs)</option>`
       ).join('');
     if (activeSlug) {
-      state.activeWorkspaceSlug = activeSlug;
+      setActiveConversation(activeSlug, state.activeThreadSlug);
     } else if (workspaces.length > 0 && !state.activeWorkspaceSlug) {
-      state.activeWorkspaceSlug = workspaces[0].slug;
+      setActiveConversation(workspaces[0].slug, 'default');
       els.workspaceSelect.value = workspaces[0].slug;
     }
     updateActionButtons();
@@ -919,9 +976,9 @@
 
       <div class="setting-row">
         <label class="setting-label">Max Iterations</label>
-        <span class="setting-desc">Maksimum iterasi ReAct loop (1-10). Default 5.</span>
+        <span class="setting-desc">Maximum number of ReAct loop iterations (1–20). Default: 5.</span>
         <div class="setting-control">
-          <input type="number" class="setting-input" id="set-agent-max-iter" min="1" max="10" />
+          <input type="number" class="setting-input" id="set-agent-max-iter" min="1" max="20" />
         </div>
       </div>
 
@@ -951,7 +1008,7 @@
 
       <div class="setting-row">
         <label class="setting-label">Reset Tool Permissions</label>
-        <span class="setting-desc">Reset "always allow" permission untuk tool destruktif (file_write, terminal_exec).</span>
+        <span class="setting-desc">Reset "always allow" permissions for destructive tools (file_write, terminal_exec).</span>
         <div class="setting-control">
           <button class="btn-secondary" id="btn-reset-perms">Reset Permissions</button>
         </div>
@@ -972,7 +1029,7 @@
 
       <div class="setting-row">
         <label class="setting-label">MCP Servers (Model Context Protocol)</label>
-        <span class="setting-desc">Konfigurasi server MCP eksternal. Edit di settings.json (anythingllm.mcpServers).</span>
+        <span class="setting-desc">Configure external MCP servers in settings.json (anythingllm.mcpServers).</span>
         <div class="setting-control">
           <label class="setting-toggle">
             <input type="checkbox" id="set-auto-start-mcp" />
@@ -1074,7 +1131,7 @@
     panel.innerHTML = `
       <div class="setting-row">
         <label class="setting-label">Base URL</label>
-        <span class="setting-desc">URL root instance AnythingLLM Anda (tanpa trailing slash).</span>
+        <span class="setting-desc">Root URL of your AnythingLLM instance, without a trailing slash.</span>
         <div class="setting-control">
           <input type="text" class="setting-input" id="set-base-url" placeholder="https://ai.example.com/api" />
         </div>
@@ -1103,7 +1160,7 @@
 
       <div class="setting-row">
         <label class="setting-label">Request Timeout (ms)</label>
-        <span class="setting-desc">Timeout request ke API. Default 120000 (2 menit).</span>
+        <span class="setting-desc">API request timeout. Default: 120000 ms (2 minutes).</span>
         <div class="setting-control">
           <input type="number" class="setting-input" id="set-timeout" min="5000" max="600000" step="1000" />
         </div>
@@ -1111,7 +1168,7 @@
 
       <div class="setting-row">
         <label class="setting-label">Max Retries</label>
-        <span class="setting-desc">Retry maksimum untuk error 5xx / 429 / network. Default 3.</span>
+        <span class="setting-desc">Maximum retries for 5xx, 429, and network errors. Default: 3.</span>
         <div class="setting-control">
           <input type="number" class="setting-input" id="set-retries" min="0" max="10" />
         </div>
@@ -1306,7 +1363,7 @@
     const tokenStats = document.getElementById('token-stats-display');
     if (tokenStats && state.lastStats) {
       tokenStats.innerHTML =
-        `<div>Today tokens: <strong>${(state.lastStats.todayTokens || 0).toLocaleString()}</strong></div>` +
+        `<div>Today tokens: <strong>${(state.lastStats.todayTokens || 0).toLocaleString('en-US')}</strong></div>` +
         `<div>Est. cost today: <strong>$${((state.lastStats.estimatedCostUsd || 0)).toFixed(4)}</strong></div>` +
         `<div>Budget: <strong>$${(state.lastStats.costBudgetUsd || 0).toFixed(2)}</strong></div>`;
     }
@@ -1314,9 +1371,9 @@
     if (tokenTotal && state.lastStats) {
       tokenTotal.innerHTML =
         `<div>Total requests: <strong>${state.lastStats.totalRequests || 0}</strong></div>` +
-        `<div>Total tokens: <strong>${(state.lastStats.totalTokens || 0).toLocaleString()}</strong></div>` +
-        `<div>Tokens in: <strong>${(state.lastStats.tokensIn || 0).toLocaleString()}</strong></div>` +
-        `<div>Tokens out: <strong>${(state.lastStats.tokensOut || 0).toLocaleString()}</strong></div>` +
+        `<div>Total tokens: <strong>${(state.lastStats.totalTokens || 0).toLocaleString('en-US')}</strong></div>` +
+        `<div>Tokens in: <strong>${(state.lastStats.tokensIn || 0).toLocaleString('en-US')}</strong></div>` +
+        `<div>Tokens out: <strong>${(state.lastStats.tokensOut || 0).toLocaleString('en-US')}</strong></div>` +
         `<div>Total cost: <strong>$${((state.lastStats.estimatedCostUsd || 0)).toFixed(4)}</strong></div>`;
     }
   }
@@ -1457,9 +1514,7 @@
     const btnClearRuns = document.getElementById('btn-clear-runs');
     if (btnClearRuns) {
       btnClearRuns.addEventListener('click', () => {
-        if (confirm('Delete all agent run history?')) {
-          vscode.postMessage({ type: 'clearAgentRuns' });
-        }
+        vscode.postMessage({ type: 'clearAgentRuns' });
       });
     }
 
@@ -1482,7 +1537,7 @@
       const status = document.getElementById('api-conn-status');
       if (status) {
         status.className = 'setting-status';
-        status.textContent = '⏳ Menguji koneksi...';
+        status.textContent = '⏳ Testing connection...';
       }
       vscode.postMessage({ type: 'verifyApiConnection', payload: { baseUrl } });
     });
@@ -1507,9 +1562,7 @@
 
     // Clear API key
     onId('btn-clear-api-key', 'click', () => {
-      if (confirm('Are you sure you want to delete the API key? You will need to set it again to use the extension.')) {
-        vscode.postMessage({ type: 'clearApiKey' });
-      }
+      vscode.postMessage({ type: 'clearApiKey' });
     });
 
     // Donate buttons (About tab)
@@ -1587,13 +1640,10 @@
   });
 
   on(els.btnNewThread, 'click', () => {
-    const name = prompt('Nama thread baru:', 'New Thread');
-    if (name !== null) {
-      vscode.postMessage({
-        type: 'newThread',
-        payload: { name, workspaceSlug: state.activeWorkspaceSlug },
-      });
-    }
+    vscode.postMessage({
+      type: 'newThread',
+      payload: { workspaceSlug: state.activeWorkspaceSlug },
+    });
   });
 
   on(els.btnUpload, 'click', () => {
@@ -1602,7 +1652,7 @@
       type: 'uploadActiveFile',
       payload: { workspaceSlug: state.activeWorkspaceSlug },
     });
-    showProgress('Mengupload file aktif...');
+    showProgress('Uploading active file...');
   });
 
   on(els.btnSearch, 'click', () => {
@@ -1611,9 +1661,7 @@
   });
 
   on(els.btnClear, 'click', () => {
-    if (confirm('Bersihkan semua pesan chat?')) {
-      vscode.postMessage({ type: 'clearChat' });
-    }
+    vscode.postMessage({ type: 'clearChat' });
   });
 
   on(els.btnSettings, 'click', openSettings);
@@ -1623,7 +1671,10 @@
   });
 
   // Input
-  on(els.input, 'input', autoResize);
+  on(els.input, 'input', () => {
+    autoResize();
+    saveCurrentDraft();
+  });
   on(els.input, 'keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
@@ -1650,12 +1701,15 @@
   // ──────────────────────────────────────────────────────────────────────────
   // v0.3.0 — Think blocks (collapsible reasoning)
   // ──────────────────────────────────────────────────────────────────────────
-  function handleThinkingChunk(text) {
+  function handleThinkingChunk(text, iteration) {
     if (!state.currentAssistantMessageEl) {
       state.currentAssistantMessageEl = appendMessage('assistant', '', state.agentMode ? 'agent' : state.activeCommand);
     }
     const contentEl = state.currentAssistantMessageEl.querySelector('.message-content');
-    let thinkBlock = contentEl.querySelector('.think-block');
+    const iterationKey = Number.isInteger(iteration) ? String(iteration) : '';
+    let thinkBlock = Array.from(contentEl.querySelectorAll('.think-block')).find((block) =>
+      (block.dataset.iteration || '') === iterationKey
+    );
     if (!thinkBlock) {
       thinkBlock = document.createElement('div');
       thinkBlock.className = 'think-block collapsed';
@@ -1667,6 +1721,10 @@
           `<span class="think-stats"></span>` +
         `</div>` +
         `<div class="think-block-body"></div>`;
+      if (iterationKey) {
+        thinkBlock.dataset.iteration = iterationKey;
+        thinkBlock.querySelector('.think-label').textContent = `AI Thinking — Iteration ${iterationKey}`;
+      }
       contentEl.insertBefore(thinkBlock, contentEl.querySelector('.message-body'));
       // Insert before the body
       const body = contentEl.querySelector('.message-body');
@@ -1691,7 +1749,16 @@
   // ──────────────────────────────────────────────────────────────────────────
   function handleHistoryLoaded(session) {
     if (!session || !session.messages || session.messages.length === 0) {
-      // Show welcome
+      els.messages.innerHTML = `
+        <div class="welcome">
+          <div class="welcome-icon">⚡</div>
+          <h2>AnythingLLM Chat</h2>
+          <p>Start a conversation with your workspace.</p>
+        </div>`;
+      state.currentAssistantMessageEl = null;
+      state.currentAssistantText = '';
+      state.currentAgentPlanEl = null;
+      state.agentSteps.clear();
       return;
     }
     // Clear welcome
@@ -2004,12 +2071,10 @@
         `<span class="doc-meta">${escapeHtml(d.type)} • ${sizeStr}</span>` +
         `<button class="doc-delete" data-name="${escapeHtml(d.name)}">Delete</button>`;
       item.querySelector('.doc-delete').addEventListener('click', () => {
-        if (confirm(`Delete document "${d.name}" from the workspace?`)) {
-          vscode.postMessage({
-            type: 'deleteDocument',
-            payload: { workspaceSlug, docName: d.name },
-          });
-        }
+        vscode.postMessage({
+          type: 'deleteDocument',
+          payload: { workspaceSlug, docName: d.name },
+        });
       });
       list.appendChild(item);
     }
@@ -2021,8 +2086,7 @@
   // v0.3.0 — Export chat
   // ──────────────────────────────────────────────────────────────────────────
   onId('btn-export', 'click', () => {
-    const choice = confirm('Export as Markdown (OK) or JSON (Cancel)?');
-    vscode.postMessage({ type: 'exportChat', payload: { format: choice ? 'md' : 'json' } });
+    vscode.postMessage({ type: 'exportChat' });
   });
 
   // ──────────────────────────────────────────────────────────────────────────
@@ -2178,7 +2242,7 @@
       `<div class="history-item">` +
         `<div>` +
           `<div class="history-item-title">${escapeHtml(r.goal.slice(0, 80))}</div>` +
-          `<div class="history-item-meta">${new Date(r.startedAt).toLocaleString('id-ID')} • ${r.status} • ${r.iterations} iters • ${r.tokensIn + r.tokensOut} tok</div>` +
+          `<div class="history-item-meta">${new Date(r.startedAt).toLocaleString('en-US')} • ${r.status} • ${r.iterations} iters • ${r.tokensIn + r.tokensOut} tok</div>` +
         `</div>` +
       `</div>`
     ).join('');

@@ -82,7 +82,7 @@ export class TokenTracker {
       this.budgetWarningEmitted = true;
       this.onBudgetWarning.fire(stats.totalEstimatedCostUsd);
       vscode.window.showWarningMessage(
-        `AnythingLLM: Estimasi biaya harian $${stats.totalEstimatedCostUsd.toFixed(4)} melebihi budget $${this.budgetUsd.toFixed(2)}.`,
+        `AnythingLLM: Estimated daily cost of $${stats.totalEstimatedCostUsd.toFixed(4)} exceeds the budget of $${this.budgetUsd.toFixed(2)}.`,
         'Open Settings'
       ).then((a) => {
         if (a === 'Open Settings') {

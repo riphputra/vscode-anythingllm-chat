@@ -51,6 +51,13 @@ export interface ChatStreamChunk {
   error?: string;
   /** Reasoning / chain-of-thought tokens (DeepSeek-R1, o1-style models) */
   reasoningResponse?: string;
+  /** Token counts provided by the upstream model, when available */
+  usage?: {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    input_tokens?: number;
+    output_tokens?: number;
+  };
   /** Native function/tool calls emitted by the model */
   toolCalls?: Array<NativeToolCall>;
 }
@@ -101,7 +108,7 @@ export interface UploadMetadata {
 export interface ChatRequestOptions {
   message: string;
   mode?: 'chat' | 'query';
-  threadSlug?: string;
+  threadSlug: string;
   sessionId?: string;
   attachments?: Array<{ name: string; content: string }>;
   /** Multi-turn conversation history (newest last) */
@@ -233,6 +240,8 @@ export interface ChatMessage {
   sources?: Array<{ title?: string; source: string; text?: string }>;
   /** Pinned by user */
   pinned?: boolean;
+  /** Retained for display but excluded from future multi-turn context after clearing. */
+  excludeFromContext?: boolean;
   /** Agent steps (if message is from agent run) */
   agentSteps?: AgentStep[];
   /** Image attachments as data URLs (preview only — not persisted in globalState) */
@@ -247,6 +256,7 @@ export interface ChatMessage {
 export interface ChatSession {
   id: string;
   workspaceSlug: string;
+  threadSlug?: string;
   createdAt: number;
   updatedAt: number;
   title: string;
@@ -264,9 +274,11 @@ export interface AgentRunRecord {
   startedAt: number;
   endedAt?: number;
   status: 'running' | 'completed' | 'failed' | 'cancelled';
+  terminationReason?: 'completed' | 'loop_detected' | 'timeout' | 'stream_aborted' | 'failed';
   iterations: number;
   steps: AgentStep[];
   finalResponse?: string;
+  reasoning?: string;
   sourcesCount: number;
   tokensIn: number;
   tokensOut: number;
